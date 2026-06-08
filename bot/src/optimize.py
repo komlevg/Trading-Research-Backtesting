@@ -1,0 +1,2168 @@
+import os
+import sys
+import argparse
+from cli_utils import help_requested
+
+if sys.platform.startswith("win"):
+    # ==== BEGIN fcntl stub for Windows ====
+    try:
+        import fcntl
+    except ImportError:
+        # create a fake module so later `import fcntl` works without error
+        class _FcntlStub:
+            LOCK_EX = None
+            LOCK_SH = None
+            LOCK_UN = None
+
+            def lockf(self, *args, **kwargs):
+                pass
+
+            def ioctl(self, *args, **kwargs):
+                pass
+
+        sys.modules["fcntl"] = _FcntlStub()
+        fcntl = sys.modules["fcntl"]
+    # ==== END fcntl stub for Windows ====
+
+# Rust extension check before importing compiled module
+from rust_utils import check_and_maybe_compile, verify_loaded_runtime_extension
+
+_rust_parser = argparse.ArgumentParser(add_help=False)
+_rust_parser.add_argument("--skip-rust-compile", action="store_true", help="Skip Rust build check.")
+_rust_parser.add_argument(
+    "--force-rust-compile", action="store_true", help="Force rebuild of Rust extension."
+)
+_rust_parser.add_argument(
+    "--fail-on-stale-rust",
+    action="store_true",
+    help="Abort if Rust extension appears stale instead of attempting rebuild.",
+)
+_rust_known, _rust_remaining = _rust_parser.parse_known_args()
+_help_only = help_requested(_rust_remaining)
+try:
+    check_and_maybe_compile(
+        skip=_help_only
+        or _rust_known.skip_rust_compile
+        or os.environ.get("SKIP_RUST_COMPILE", "").lower() in ("1", "true", "yes"),
+        force=_rust_known.force_rust_compile,
+        fail_on_stale=_rust_known.fail_on_stale_rust,
+    )
+except Exception as exc:
+    print(f"Rust extension check failed: {exc}")
+    sys.exit(1)
+sys.argv = [sys.argv[0]] + _rust_remaining
+
+import passivbot_rust as pbr
+verify_loaded_runtime_extension()
+from backtest import (
+    prepare_hlcvs_mss,
+    build_backtest_payload,
+    execute_backtest,
+)
+import asyncio
+import argparse
+import multiprocessing
+import time
+from collections import defaultdict
+from cli_utils import (
+    add_help_all_argument,
+    build_command_parser,
+    expand_help_all_argv,
+    get_cli_prog,
+    help_all_requested,
+)
+from config import load_input_config, load_prepared_config, prepare_config
+from config.access import get_optional_config_value, require_config_value
+from config.limits import normalize_limit_entries, parse_limit_cli_entries
+from config.metrics import resolve_metric_value
+from config.scoring import (
+    ObjectiveSpec,
+    default_scoring_weights,
+    extract_objective_specs,
+    objective_index_map,
+    objective_metric_names,
+    to_engine_value,
+)
+from config.parse import load_raw_config as load_hjson_config
+from config.schema import get_template_config
+from warmup_utils import compute_backtest_warmup_minutes
+from config_utils import (
+    format_bot_config,
+    add_config_arguments,
+    project_template_config_for_cli,
+    update_config_with_args,
+    recursive_config_update,
+    merge_negative_cli_values,
+    clean_config,
+    strip_config_metadata,
+)
+from pure_funcs import (
+    denumpyize,
+    sort_dict_keys,
+    calc_hash,
+    str2bool,
+)
+from utils import date_to_ts, ts_to_date, utc_ms, make_get_filepath, format_approved_ignored_coins
+from logging_setup import configure_logging, resolve_log_level
+from materialized_cache import release_materialized_payload
+from copy import deepcopy
+import gc
+import numpy as np
+from uuid import uuid4
+import logging
+import traceback
+import json
+import pprint
+
+try:
+    from deap import base, creator, tools, algorithms
+except ImportError:  # pragma: no cover - allow import in minimal test envs
+
+    class _DummyFitness:
+        weights = ()
+
+        def __init__(self, values=()):
+            self.values = values
+
+        def wvalues(self):
+            return self.values
+
+    class _DummyBase:
+        Fitness = _DummyFitness
+
+    class _DummyCreator:
+        def create(self, *args, **kwargs):
+            return None
+
+        def __getattr__(self, name):
+            raise AttributeError
+
+    base = _DummyBase()
+    creator = _DummyCreator()
+    tools = algorithms = None
+import math
+import fcntl
+from optimizer_overrides import optimizer_overrides
+from opt_utils import (
+    make_json_serializable,
+    generate_incremental_diff,
+    round_floats,
+    quantize_floats,
+    deep_updated,
+)
+from limit_utils import expand_limit_checks, compute_limit_violation
+from pareto_store import ParetoStore
+import msgpack
+from typing import Sequence, Tuple, List, Dict, Any, Optional
+from shared_arrays import SharedArrayManager, attach_shared_array
+from ohlcv_utils import align_and_aggregate_hlcvs
+from optimize_suite import (
+    ScenarioEvalContext,
+    prepare_suite_contexts,
+)
+from suite_runner import (
+    SuiteScenario,
+    ScenarioResult,
+    extract_suite_config,
+    filter_scenarios_by_label,
+    aggregate_metrics,
+    build_suite_metrics_payload,
+)
+from metrics_schema import build_scenario_metrics, flatten_metric_stats
+from optimization.bounds import (
+    Bound,
+    enforce_bounds,
+)
+from optimization.backend_shared import cancel_pending_async_results, drain_async_results
+from optimization.config_adapter import extract_bounds_tuple_list_from_config
+from optimization.backends import get_backend_runner
+from optimization.config_adapter import get_optimization_key_paths, OPTIMIZABLE_BOT_KEY_PATHS
+from optimization.warmup import (
+    build_optimizer_vector_config,
+    compute_optimizer_per_coin_warmup_minutes,
+    stamp_warmup_metadata,
+)
+from optimization.shape import OptimizationShape, build_optimization_shape
+from optimization.deap_adapters import (
+    mutPolynomialBoundedWrapper,
+    cxSimulatedBinaryBoundedWrapper,
+)
+from multiprocessing_utils import ignore_sigint_in_worker
+
+
+class ConstraintAwareFitness(base.Fitness):
+    constraint_violation: float = 0.0
+
+    def dominates(self, other, obj=slice(None)):
+        self_violation = getattr(self, "constraint_violation", 0.0)
+        other_violation = getattr(other, "constraint_violation", 0.0)
+        if math.isclose(self_violation, other_violation, rel_tol=0.0, abs_tol=1e-12):
+            return super().dominates(other, obj)
+        return self_violation < other_violation
+
+
+def _apply_config_overrides(config: Dict[str, Any], overrides: Dict[str, Any]) -> None:
+    if not overrides:
+        return
+    for dotted_path, value in overrides.items():
+        if not isinstance(dotted_path, str):
+            continue
+        parts = dotted_path.split(".")
+        if not parts:
+            continue
+        target = config
+        for part in parts[:-1]:
+            if part not in target or not isinstance(target[part], dict):
+                target[part] = {}
+            target = target[part]
+        target[parts[-1]] = value
+
+
+_BOOL_LITERALS = {"1", "0", "true", "false", "t", "f", "yes", "no", "y", "n"}
+
+
+def _looks_like_bool_token(value: str) -> bool:
+    return value.lower() in _BOOL_LITERALS
+
+
+def _normalize_optional_bool_flag(argv: list[str], flag: str) -> list[str]:
+    result: list[str] = []
+    i = 0
+    while i < len(argv):
+        token = argv[i]
+        if token == flag:
+            next_token = argv[i + 1] if i + 1 < len(argv) else None
+            if (
+                next_token
+                and not next_token.startswith("-")
+                and not _looks_like_bool_token(next_token)
+            ):
+                result.append(f"{flag}=true")
+                i += 1
+                continue
+        result.append(token)
+        i += 1
+    return result
+
+
+def _maybe_aggregate_backtest_data(hlcvs, timestamps, btc_usd_prices, mss, config):
+    candle_interval = int(config.get("backtest", {}).get("candle_interval_minutes", 1) or 1)
+    if candle_interval <= 1:
+        return hlcvs, timestamps, btc_usd_prices
+    n_before = hlcvs.shape[0]
+    hlcvs, timestamps, btc_usd_prices, offset_bars = align_and_aggregate_hlcvs(
+        hlcvs, timestamps, btc_usd_prices, candle_interval
+    )
+    logging.debug(
+        "[optimize] aggregated %dm candles: %d bars -> %d bars (trimmed %d for alignment)",
+        candle_interval,
+        n_before,
+        hlcvs.shape[0],
+        offset_bars,
+    )
+    meta = mss.setdefault("__meta__", {})
+    meta["data_interval_minutes"] = candle_interval
+    meta["candle_interval_offset_bars"] = int(offset_bars)
+    if timestamps is not None and len(timestamps) > 0:
+        meta["effective_start_ts"] = int(timestamps[0])
+        meta["effective_start_date"] = ts_to_date(int(timestamps[0]))
+    return hlcvs, timestamps, btc_usd_prices
+
+
+def _stamp_optimizer_warmup(config: dict, mss: dict, coins: list[str]) -> None:
+    """
+    Overwrite ``mss[coin]["warmup_minutes"]`` and ``["trade_start_index"]``
+    with the worst-case warmup the optimizer's search space can actually
+    produce, computed from ``optimize.bounds`` rather than the template bot
+    values.
+
+    ``prepare_hlcvs_mss`` stamps those fields from
+    ``compute_per_coin_warmup_minutes(config)``, which reads ``bot.*``
+    directly and knows nothing about bounds. When a user's template bot has
+    large decorative values (e.g. ``entry_volatility_ema_span_hours=1690``)
+    but the bounds pin those fields low, every optimizer backtest ends up
+    trading on a window sized for the template — not for the search space.
+    This helper corrects the stamping by synthesizing a max-bounds
+    individual, running it through ``individual_to_config``, and recomputing
+    warmup from the resulting config.
+
+    Must be called *after* ``prepare_hlcvs_mss`` and *before* the Evaluator
+    reads ``mss``.
+    """
+    warmup_map = compute_optimizer_per_coin_warmup_minutes(config)
+    stamped = stamp_warmup_metadata(mss, coins, warmup_map)
+    if stamped:
+        summary = ", ".join(
+            f"{count}x(warmup={w},start={s})" for (w, s), count in stamped.items()
+        )
+        logging.info(
+            "Optimizer warmup stamped from bounds | %d coins | %s",
+            sum(stamped.values()),
+            summary,
+        )
+
+
+def _register_exchange_data(
+    exchange: str,
+    prepare_result: tuple,
+    config: dict,
+    *,
+    msss: dict,
+    hlcvs_specs: dict,
+    btc_usd_specs: dict,
+    timestamps_dict: dict,
+    array_manager: SharedArrayManager,
+) -> tuple[list[str], dict]:
+    """
+    Register one exchange's prepared data into the optimizer's shared-memory
+    pools. Consolidates the previously-duplicated setup logic for the
+    combined and per-exchange branches. No behavioral change from the
+    original inline code; see commit history for the fix that later hooks
+    into this helper.
+    """
+    coins, hlcvs, mss, _results_path, _cache_dir, btc_usd_prices, timestamps = prepare_result
+    prepared_hlcvs = hlcvs
+    hlcvs, timestamps, btc_usd_prices = _maybe_aggregate_backtest_data(
+        hlcvs, timestamps, btc_usd_prices, mss, config
+    )
+    _stamp_optimizer_warmup(config, mss, coins)
+    timestamps_dict[exchange] = (
+        None if timestamps is None else np.array(timestamps, dtype=np.int64, copy=True, order="C")
+    )
+    config["backtest"]["coins"][exchange] = coins
+    msss[exchange] = mss
+    validate_array(hlcvs, "hlcvs")
+    hlcvs_array = np.array(hlcvs, dtype=np.float64, copy=True, order="C")
+    hlcvs_spec, _ = array_manager.create_from(hlcvs_array)
+    hlcvs_specs[exchange] = hlcvs_spec
+    btc_usd_array = np.array(btc_usd_prices, dtype=np.float64, copy=True, order="C")
+    validate_array(btc_usd_array, f"btc_usd_data for {exchange}", allow_nan=False)
+    btc_usd_spec, _ = array_manager.create_from(btc_usd_array)
+    btc_usd_specs[exchange] = btc_usd_spec
+    release_materialized_payload(prepared_hlcvs)
+    release_materialized_payload(hlcvs)
+    return coins, mss
+
+
+class ResultRecorder:
+    def __init__(
+        self,
+        *,
+        results_dir: str,
+        sig_digits: int,
+        flush_interval: int,
+        scoring_keys: Sequence[str],
+        compress: bool,
+        write_all_results: bool,
+        pareto_max_size: int = 1000,
+        bounds: Optional[Sequence[Bound]] = None,
+    ):
+        self.store = ParetoStore(
+            directory=results_dir,
+            sig_digits=sig_digits,
+            bounds=bounds,
+            flush_interval=flush_interval,
+            log_name="optimizer.pareto",
+            max_size=pareto_max_size,
+        )
+        self.write_all = write_all_results
+        self.compress = compress
+        self.results_file = None
+        self.packer = None
+        if self.write_all:
+            filename = os.path.join(results_dir, "all_results.bin")
+            self.results_file = open(filename, "ab")
+            self.packer = msgpack.Packer(use_bin_type=True)
+        self.prev_data = None
+        self.counter = 0
+        self.scoring_specs = extract_objective_specs(scoring_keys)
+        self.scoring_keys = [spec.metric for spec in self.scoring_specs]
+
+    def record(self, data: dict) -> None:
+        if self.write_all and self.results_file:
+            if self.compress:
+                if self.prev_data is None or self.counter % 100 == 0:
+                    output_data = make_json_serializable(data)
+                else:
+                    diff = generate_incremental_diff(self.prev_data, data)
+                    output_data = make_json_serializable(diff)
+                self.counter += 1
+                self.prev_data = data
+            else:
+                output_data = data
+            try:
+                self.results_file.write(self.packer.pack(output_data))
+                self.results_file.flush()
+            except Exception as exc:
+                logging.error(f"Error writing results: {exc}")
+        metrics_block = data.get("metrics", {}) or {}
+        violation = metrics_block.get("constraint_violation")
+        try:
+            updated = self.store.add_entry(data)
+        except Exception as exc:
+            logging.error(f"ParetoStore error: {exc}")
+        else:
+            if updated:
+                objectives_block = metrics_block.get("objectives", {})
+                violation_str = (
+                    f" | constraint={pbr.round_dynamic(violation, 3)}"
+                    if isinstance(violation, (int, float))
+                    else ""
+                )
+                logging.info(
+                    "Pareto update | eval=%d | front=%d | objectives=%s%s",
+                    self.store.n_iters,
+                    len(self.store._front),
+                    _format_objectives(objectives_block, scoring_keys=self.scoring_keys),
+                    violation_str,
+                )
+
+    def flush(self) -> None:
+        self.store.flush_now()
+
+    def close(self) -> None:
+        if self.results_file:
+            self.results_file.close()
+
+
+logging.basicConfig(
+    format="%(asctime)s %(processName)-12s %(levelname)-8s %(message)s",
+    level=logging.INFO,
+    datefmt="%Y-%m-%dT%H:%M:%S",
+)
+
+
+TEMPLATE_CONFIG_MODE = "v7"
+INVALID_BACKTEST_CANDIDATE_PENALTY = 1e18
+DEFAULT_PARETO_MAX_SIZE = 1000
+_RECOVERABLE_BACKTEST_PANIC_PATTERNS = (
+    "hard-stop evaluation failed",
+    "equity must be finite and > 0",
+    "peak_strategy_equity must be finite and > 0",
+)
+
+
+def _format_objectives(
+    values: Sequence[float] | dict[str, Any],
+    *,
+    scoring_keys: Sequence[str] | None = None,
+) -> str:
+    if isinstance(values, dict):
+        parts = []
+        if scoring_keys:
+            for idx, key in enumerate(scoring_keys):
+                value = resolve_metric_value(values, key)
+                if value is None:
+                    value = values.get(f"w_{idx}")
+                if value is None:
+                    continue
+                parts.append(f"{key}={float(value):.3g}")
+            if parts:
+                return "[" + ", ".join(parts) + "]"
+        for key, value in values.items():
+            if value is None:
+                continue
+            parts.append(f"{key}={float(value):.3g}")
+        return "[" + ", ".join(parts) + "]" if parts else "[]"
+    if isinstance(values, np.ndarray):
+        values = values.tolist()
+    if not values:
+        return "[]"
+    return "[" + ", ".join(f"{float(v):.3g}" for v in values) + "]"
+
+
+def _format_available_metric_keys(metrics: dict[str, Any], *, limit: int = 20) -> str:
+    keys = sorted(str(key) for key in metrics)
+    if not keys:
+        return "<none>"
+    rendered = ", ".join(keys[:limit])
+    if len(keys) > limit:
+        rendered += f", ... ({len(keys) - limit} more)"
+    return rendered
+
+
+def _is_recoverable_backtest_candidate_error(exc: BaseException) -> bool:
+    name = exc.__class__.__name__
+    message = str(exc)
+    if name == "PanicException":
+        return any(pattern in message for pattern in _RECOVERABLE_BACKTEST_PANIC_PATTERNS)
+    if isinstance(exc, ValueError):
+        return "hard-stop evaluation failed" in message and any(
+            pattern in message
+            for pattern in (
+                "equity must be finite and > 0",
+                "peak_strategy_equity must be finite and > 0",
+            )
+        )
+    return False
+
+
+def _build_invalid_candidate_metrics(
+    scoring_keys: Sequence[str],
+    error: str,
+    *,
+    include_stats: bool = True,
+    include_suite_metrics: bool = False,
+) -> tuple[tuple[float, ...], float, dict]:
+    specs = extract_objective_specs(scoring_keys)
+    raw_objectives = {spec.metric: 0.0 for spec in specs}
+    objectives = tuple(to_engine_value(spec, 0.0) for spec in specs)
+    metrics_payload = {
+        "objectives": raw_objectives,
+        "constraint_violation": INVALID_BACKTEST_CANDIDATE_PENALTY,
+        "error": error,
+    }
+    if include_stats:
+        metrics_payload["stats"] = {}
+    if include_suite_metrics:
+        metrics_payload["suite_metrics"] = {}
+    return objectives, INVALID_BACKTEST_CANDIDATE_PENALTY, metrics_payload
+
+
+def _analysis_indicates_liquidation(analysis: dict | None, config: dict) -> bool:
+    del config
+    if not isinstance(analysis, dict):
+        return False
+    liquidated = analysis.get("liquidated")
+    if not isinstance(liquidated, (bool, int)):
+        return False
+    return bool(liquidated)
+
+
+def _set_candidate_metrics(individual, metrics_payload) -> None:
+    if hasattr(individual, "__dict__"):
+        individual.evaluation_metrics = metrics_payload
+
+
+def _clear_candidate_metrics(individual) -> None:
+    if hasattr(individual, "evaluation_metrics"):
+        delattr(individual, "evaluation_metrics")
+
+
+def _record_individual_result(individual, evaluator_config, overrides_list, recorder):
+    metrics = getattr(individual, "evaluation_metrics", {}) or {}
+    suite_metrics = metrics.pop("suite_metrics", None)
+    config = individual_to_config(individual, optimizer_overrides, overrides_list, evaluator_config)
+    entry = clean_config(strip_config_metadata(config))
+    if suite_metrics is not None:
+        entry["suite_metrics"] = suite_metrics
+        bt = entry.get("backtest")
+        if isinstance(bt, dict):
+            bt.pop("coins", None)
+    if metrics:
+        if "constraint_violation" not in metrics:
+            violation = getattr(individual, "constraint_violation", None)
+            if violation is not None:
+                metrics["constraint_violation"] = violation
+        entry["metrics"] = metrics
+    recorder.record(entry)
+    _clear_candidate_metrics(individual)
+
+
+def ea_mu_plus_lambda_stream(
+    population,
+    toolbox,
+    mu,
+    lambda_,
+    cxpb,
+    mutpb,
+    ngen,
+    stats,
+    halloffame,
+    verbose,
+    recorder,
+    evaluator_config,
+    overrides_list,
+    pool,
+    duplicate_counter,
+    pool_state,
+):
+    logbook = tools.Logbook()
+    logbook.header = "gen", "evals", "min", "max"
+
+    start_time = time.time()
+    total_evals = 0
+    liquidation_total = 0
+    liquidation_prev_total = 0
+
+    def evaluate_and_record(individuals):
+        nonlocal total_evals, liquidation_total
+        if not individuals:
+            return 0
+        logging.debug("Evaluating %d candidates", len(individuals))
+        pending = {}
+        for idx, ind in enumerate(individuals):
+            pending[pool.apply_async(toolbox.evaluate, (ind,))] = idx
+
+        completed = {"count": 0}
+
+        def _on_result(idx, payload):
+            nonlocal liquidation_total
+            fit_values, penalty, metrics = payload
+            ind = individuals[idx]
+            ind.fitness.values = fit_values
+            ind.fitness.constraint_violation = penalty
+            ind.constraint_violation = penalty
+            if metrics and isinstance(metrics, dict):
+                suite = metrics.get("suite_metrics", {}) or {}
+                metric_map = suite.get("metrics", {}) or {}
+                adg_entry = metric_map.get("adg_pnl", {}) or {}
+                prh_entry = metric_map.get("peak_recovery_hours_pnl", {}) or {}
+                logging.debug(
+                    "Eval metrics | idx=%d adg_pnl=%s peak_recovery_hours_pnl=%s",
+                    idx,
+                    adg_entry.get("aggregated"),
+                    prh_entry.get("aggregated"),
+                )
+                scenario_labels = suite.get("scenario_labels") or []
+                if not scenario_labels and isinstance(adg_entry, dict):
+                    scenario_labels = list((adg_entry.get("scenarios") or {}).keys())
+                for label in scenario_labels:
+                    adg_val = (adg_entry.get("scenarios") or {}).get(label)
+                    prh_val = (prh_entry.get("scenarios") or {}).get(label)
+                    logging.debug(
+                        "Eval metrics scenario | idx=%d label=%s adg_pnl=%s peak_recovery_hours_pnl=%s",
+                        idx,
+                        label,
+                        adg_val,
+                        prh_val,
+                    )
+            if metrics is not None:
+                if bool(metrics.get("liquidated")):
+                    liquidation_total += 1
+                _set_candidate_metrics(ind, metrics)
+                _record_individual_result(ind, evaluator_config, overrides_list, recorder)
+            else:
+                _clear_candidate_metrics(ind)
+            completed["count"] += 1
+
+        def _on_interrupt(still_pending):
+            logging.info("Evaluation interrupted; terminating pending tasks...")
+            cancel_pending_async_results(still_pending)
+            if not pool_state["terminated"]:
+                logging.info("Terminating worker pool immediately due to interrupt...")
+                pool.terminate()
+                pool_state["terminated"] = True
+        drain_async_results(
+            pending,
+            poll_interval_seconds=0.1,
+            on_result=_on_result,
+            on_interrupt=_on_interrupt,
+        )
+
+        total_evals += completed["count"]
+        return completed["count"]
+
+    dup_prev_total = 0
+    dup_prev_resolved = 0
+    dup_prev_reused = 0
+
+    def log_generation(gen, nevals, record):
+        nonlocal dup_prev_total, dup_prev_resolved, dup_prev_reused, liquidation_prev_total
+        best = record.get("min") if record else None
+        front_size = len(halloffame) if halloffame is not None else 0
+        dup_tot = duplicate_counter["total"]
+        dup_res = duplicate_counter["resolved"]
+        dup_reuse = duplicate_counter["reused"]
+        dup_ratio = (dup_tot / total_evals) if total_evals else 0.0
+        dup_delta = dup_tot - dup_prev_total
+        dup_res_delta = dup_res - dup_prev_resolved
+        dup_reuse_delta = dup_reuse - dup_prev_reused
+        dup_gen_ratio = (dup_delta / nevals) if nevals else 0.0
+        liquidation_delta = liquidation_total - liquidation_prev_total
+        logging.info(
+            (
+                "Gen %d complete | evals=%d | total=%d | front=%d | best=%s | "
+                "dups=%d (resolved=%d reused=%d) | dup_delta=%d (res=%d reuse=%d) | "
+                "dup_ratio=%.2f%% | dup_gen=%.2f%% | "
+                "n_bankruptcies=%d (delta=%d) | elapsed=%.1fs"
+            ),
+            gen,
+            nevals,
+            total_evals,
+            front_size,
+            _format_objectives(best),
+            dup_tot,
+            dup_res,
+            dup_reuse,
+            dup_delta,
+            dup_res_delta,
+            dup_reuse_delta,
+            dup_ratio * 100.0,
+            dup_gen_ratio * 100.0,
+            liquidation_total,
+            liquidation_delta,
+            time.time() - start_time,
+        )
+        dup_prev_total = dup_tot
+        dup_prev_resolved = dup_res
+        dup_prev_reused = dup_reuse
+        liquidation_prev_total = liquidation_total
+        if verbose and record:
+            logging.debug("Logbook: %s", " ".join(f"{k}={v}" for k, v in record.items()))
+
+    invalid_ind = [ind for ind in population if not ind.fitness.valid]
+    if invalid_ind:
+        logging.info("Evaluating initial population (%d candidates)...", len(invalid_ind))
+    nevals = evaluate_and_record(invalid_ind)
+
+    if halloffame is not None:
+        halloffame.update(population)
+
+    record = stats.compile(population) if stats is not None else {}
+    logbook.record(gen=0, nevals=nevals, **record)
+    log_generation(0, nevals, record)
+
+    if len(population) < 2:
+        logging.warning(
+            "Population too small for crossover/mutation (size=%d); skipping evolution steps",
+            len(population),
+        )
+        return population, logbook
+
+    for gen in range(1, ngen + 1):
+        offspring = algorithms.varOr(population, toolbox, lambda_, cxpb, mutpb)
+        invalid_ind = [ind for ind in offspring if not ind.fitness.valid]
+        nevals = evaluate_and_record(invalid_ind)
+
+        population[:] = toolbox.select(population + offspring, mu)
+
+        if halloffame is not None:
+            halloffame.update(population)
+
+        record = stats.compile(population) if stats is not None else {}
+        logbook.record(gen=gen, nevals=nevals, **record)
+        log_generation(gen, nevals, record)
+
+    logging.info(
+        "Optimization summary | generations=%d | total_evals=%d | front=%d | duration=%.1fs",
+        ngen,
+        total_evals,
+        len(halloffame) if halloffame is not None else 0,
+        time.time() - start_time,
+    )
+    return population, logbook
+
+
+def individual_to_config(individual, optimizer_overrides, overrides_list, template, key_paths=None):
+    """
+    assume individual is already bound enforced (or will be after)
+    """
+    return build_optimizer_vector_config(
+        individual,
+        template,
+        key_paths=key_paths,
+        overrides_list=overrides_list,
+    )
+
+
+def config_to_individual(
+    config,
+    bounds,
+    sig_digits=None,
+    key_paths=None,
+    optimization_shape: OptimizationShape | None = None,
+):
+    if optimization_shape is not None:
+        bounds = optimization_shape.bounds
+        if sig_digits is None:
+            sig_digits = optimization_shape.sig_digits
+        if key_paths is None:
+            key_paths = optimization_shape.key_paths
+    values = []
+    if key_paths is None:
+        key_paths = get_optimization_key_paths(config)
+    for _, path in key_paths:
+        target = config
+        for part in path:
+            target = target[part]
+        values.append(target)
+    return enforce_bounds(
+        values,
+        bounds,
+        sig_digits,
+    )
+
+
+def validate_array(arr, name, allow_nan=True):
+    if not allow_nan and np.isnan(arr).any():
+        raise ValueError(f"{name} contains NaN values")
+    if np.isinf(arr).any():
+        raise ValueError(f"{name} contains inf values")
+    if allow_nan and np.isnan(arr).all():
+        raise ValueError(f"{name} is entirely NaN")
+
+
+class Evaluator:
+    def __init__(
+        self,
+        hlcvs_specs,
+        btc_usd_specs,
+        msss,
+        config,
+        seen_hashes=None,
+        duplicate_counter=None,
+        timestamps=None,
+        shared_array_manager: SharedArrayManager | None = None,
+    ):
+        logging.debug("Initializing Evaluator...")
+        self.hlcvs_specs = hlcvs_specs
+        self.btc_usd_specs = btc_usd_specs
+        self.msss = msss
+        self.timestamps = timestamps or {}
+        self.exchanges = list(hlcvs_specs.keys())
+        self.shared_array_manager = shared_array_manager
+        self.shared_hlcvs_np = {}
+        self.shared_btc_np = {}
+        self._attachments = {"hlcvs": {}, "btc": {}}
+
+        for exchange in self.exchanges:
+            logging.debug("Preparing cached parameters for %s...", exchange)
+            if self.shared_array_manager is not None:
+                self.shared_hlcvs_np[exchange] = self.shared_array_manager.view(
+                    self.hlcvs_specs[exchange]
+                )
+                btc_spec = self.btc_usd_specs.get(exchange)
+                if btc_spec is not None:
+                    self.shared_btc_np[exchange] = self.shared_array_manager.view(btc_spec)
+
+        self.config = config
+        logging.debug("Evaluator initialization complete.")
+        logging.info("Evaluator ready | exchanges=%d", len(self.exchanges))
+        self.seen_hashes = seen_hashes if seen_hashes is not None else {}
+        self.duplicate_counter = duplicate_counter if duplicate_counter is not None else {"count": 0}
+        self.optimization_shape = build_optimization_shape(self.config)
+        self.bounds = list(self.optimization_shape.bounds)
+        self.key_paths = list(self.optimization_shape.key_paths)
+        self.sig_digits = self.optimization_shape.sig_digits
+        self.use_duplicate_guard = True
+        self.scoring_specs = extract_objective_specs(self.config)
+        self.scoring_weights = default_scoring_weights()
+
+        self.build_limit_checks()
+
+    def _ensure_attached(self, exchange: str) -> None:
+        if exchange not in self.shared_hlcvs_np:
+            spec = self.hlcvs_specs[exchange]
+            attachment = attach_shared_array(spec)
+            self._attachments["hlcvs"][exchange] = attachment
+            self.shared_hlcvs_np[exchange] = attachment.array
+        if exchange not in self.shared_btc_np:
+            btc_spec = self.btc_usd_specs.get(exchange)
+            if btc_spec is not None:
+                attachment = attach_shared_array(btc_spec)
+                self._attachments["btc"][exchange] = attachment
+                self.shared_btc_np[exchange] = attachment.array
+
+    def perturb_step_digits(self, individual, change_chance=0.5):
+        perturbed = []
+        for i, val in enumerate(individual):
+            if np.random.random() < change_chance:  # x% chance of leaving unchanged
+                perturbed.append(val)
+                continue
+            bound = self.bounds[i]
+            if bound.high == bound.low:
+                perturbed.append(val)
+                continue
+
+            # For stepped parameters, move by the defined step
+            if bound.is_stepped:
+                step = bound.step
+            elif val != 0.0:
+                exponent = math.floor(math.log10(abs(val))) - (self.sig_digits - 1)
+                step = 10**exponent
+            else:
+                step = (bound.high - bound.low) * 10 ** -(self.sig_digits - 1)
+
+            direction = np.random.choice([-1.0, 1.0])
+            new_val = val + step * direction
+            # For stepped params, don't round_dynamic; quantization will happen in enforce_bounds
+            if bound.is_stepped:
+                perturbed.append(new_val)
+            else:
+                perturbed.append(pbr.round_dynamic(new_val, self.sig_digits))
+
+        return perturbed
+
+    def perturb_x_pct(self, individual, magnitude=0.01):
+        perturbed = []
+        for i, val in enumerate(individual):
+            bound = self.bounds[i]
+            if bound.high == bound.low:
+                perturbed.append(val)
+                continue
+            new_val = val * (1 + np.random.uniform(-magnitude, magnitude))
+            # For stepped params, don't round_dynamic; quantization will happen in enforce_bounds
+            if bound.is_stepped:
+                perturbed.append(new_val)
+            else:
+                perturbed.append(pbr.round_dynamic(new_val, self.sig_digits))
+        return perturbed
+
+    def perturb_random_subset(self, individual, frac=0.2):
+        perturbed = list(individual)
+        n = len(individual)
+        indices = np.random.choice(n, max(1, int(frac * n)), replace=False)
+        for i in indices:
+            bound = self.bounds[i]
+            if bound.low != bound.high:
+                if bound.is_stepped:
+                    # For stepped params, move by +/- step
+                    direction = np.random.choice([-1.0, 1.0])
+                    perturbed[i] = individual[i] + bound.step * direction
+                else:
+                    delta = (bound.high - bound.low) * 0.01
+                    perturbed[i] = individual[i] + delta * np.random.uniform(-1.0, 1.0)
+        return perturbed
+
+    def perturb_sample_some(self, individual, frac=0.2):
+        perturbed = list(individual)
+        n = len(individual)
+        indices = np.random.choice(n, max(1, int(frac * n)), replace=False)
+        for i in indices:
+            bound = self.bounds[i]
+            if bound.low != bound.high:
+                perturbed[i] = bound.random_on_grid()
+        return perturbed
+
+    def perturb_gaussian(self, individual, scale=0.01):
+        perturbed = []
+        for i, val in enumerate(individual):
+            bound = self.bounds[i]
+            if bound.high == bound.low:
+                perturbed.append(val)
+                continue
+            if bound.is_stepped:
+                # For stepped params, generate gaussian number of steps to move
+                max_steps = (bound.high - bound.low) / bound.step
+                n_steps = int(np.random.normal(0, scale * max_steps) + 0.5)
+                perturbed.append(val + n_steps * bound.step)
+            else:
+                noise = np.random.normal(0, scale * (bound.high - bound.low))
+                perturbed.append(val + noise)
+        return perturbed
+
+    def perturb_large_uniform(self, individual):
+        perturbed = []
+        for i in range(len(individual)):
+            bound = self.bounds[i]
+            if bound.low == bound.high:
+                perturbed.append(bound.low)
+            else:
+                perturbed.append(bound.random_on_grid())
+        return perturbed
+
+    def evaluate(self, individual, overrides_list):
+        individual[:] = enforce_bounds(individual, self.bounds, self.sig_digits)
+        config = individual_to_config(
+            individual,
+            optimizer_overrides,
+            overrides_list,
+            self.config,
+            key_paths=self.key_paths,
+        )
+        individual_hash = calc_hash(individual)
+        if self.use_duplicate_guard:
+            if individual_hash in self.seen_hashes:
+                existing_entry = self.seen_hashes[individual_hash]
+                existing_score = None
+                existing_penalty = 0.0
+                if existing_entry is not None:
+                    existing_score, existing_penalty = existing_entry
+                self.duplicate_counter["total"] += 1
+                perturbation_funcs = [
+                    self.perturb_x_pct,
+                    self.perturb_step_digits,
+                    self.perturb_gaussian,
+                    self.perturb_random_subset,
+                    self.perturb_sample_some,
+                    self.perturb_large_uniform,
+                ]
+                for perturb_fn in perturbation_funcs:
+                    perturbed = perturb_fn(individual)
+                    perturbed = enforce_bounds(perturbed, self.bounds, self.sig_digits)
+                    new_hash = calc_hash(perturbed)
+                    if new_hash not in self.seen_hashes:
+                        individual[:] = perturbed
+                        self.seen_hashes[new_hash] = None
+                        config = individual_to_config(
+                            perturbed,
+                            optimizer_overrides,
+                            overrides_list,
+                            self.config,
+                            key_paths=self.key_paths,
+                        )
+                        self.duplicate_counter["resolved"] += 1
+                        break
+                else:
+                    if existing_score is not None:
+                        self.duplicate_counter["reused"] += 1
+                        return tuple(existing_score), existing_penalty, None
+            else:
+                self.seen_hashes[individual_hash] = None
+        analyses = {}
+        liquidated = False
+        for exchange in self.exchanges:
+            self._ensure_attached(exchange)
+            payload = build_backtest_payload(
+                self.shared_hlcvs_np[exchange],
+                self.msss[exchange],
+                config,
+                exchange,
+                self.shared_btc_np[exchange],
+                self.timestamps.get(exchange),
+                metrics_only=True,
+            )
+            try:
+                fills, equities_array, analysis = execute_backtest(payload, config)
+            except BaseException as exc:
+                if not _is_recoverable_backtest_candidate_error(exc):
+                    raise
+                error = f"{exc.__class__.__name__}: {exc}"
+                logging.debug(
+                    "Optimizer candidate invalid due to recoverable backtest failure | hash=%s | exchange=%s | error=%s",
+                    individual_hash[:12],
+                    exchange,
+                    error,
+                )
+                objectives, total_penalty, metrics_payload = _build_invalid_candidate_metrics(
+                    self.config["optimize"]["scoring"],
+                    error,
+                    include_stats=True,
+                )
+                _set_candidate_metrics(individual, metrics_payload)
+                actual_hash = calc_hash(individual)
+                self.seen_hashes[actual_hash] = (tuple(objectives), total_penalty)
+                return tuple(objectives), total_penalty, metrics_payload
+            analyses[exchange] = analysis
+            liquidated = liquidated or _analysis_indicates_liquidation(analysis, config)
+
+            # Explicitly drop large intermediate arrays to keep worker RSS low.
+            del fills
+            del equities_array
+        scenario_metrics = build_scenario_metrics(analyses)
+        aggregate_stats = scenario_metrics.get("stats", {})
+        flat_stats = flatten_metric_stats(aggregate_stats)
+        objectives, total_penalty, raw_objectives = self.calc_fitness(
+            flat_stats, return_raw_objectives=True
+        )
+        metrics_payload = {
+            "stats": aggregate_stats,
+            "objectives": raw_objectives,
+            "constraint_violation": total_penalty,
+            "liquidated": liquidated,
+        }
+        _set_candidate_metrics(individual, metrics_payload)
+        actual_hash = calc_hash(individual)
+        if self.use_duplicate_guard:
+            self.seen_hashes[actual_hash] = (tuple(objectives), total_penalty)
+        return tuple(objectives), total_penalty, metrics_payload
+
+    def build_limit_checks(self, aggregate_cfg: Dict[str, Any] | None = None):
+        limits = self.config["optimize"].get("limits", [])
+        self.limit_checks = expand_limit_checks(
+            limits,
+            self.scoring_weights,
+            penalty_weight=1e6,
+            objective_index_map=objective_index_map(self.scoring_specs),
+            aggregate_cfg=aggregate_cfg,
+        )
+
+    def calc_fitness(self, analyses_combined, *, return_raw_objectives: bool = False):
+        per_objective_modifier = [0.0] * len(self.scoring_specs)
+        global_modifier = 0.0
+        for check in self.limit_checks:
+            val = resolve_metric_value(analyses_combined, check["metric_key"])
+            if val is None:
+                raise ValueError(
+                    "missing optimizer limit metric "
+                    f"{check['metric_key']!r} for limit on {check['metric']!r}; "
+                    f"available metrics: {_format_available_metric_keys(analyses_combined)}"
+                )
+            penalty = compute_limit_violation(check, val)
+            if not penalty:
+                continue
+            targets = check.get("objective_indexes") or []
+            if targets:
+                for idx in targets:
+                    if 0 <= idx < len(per_objective_modifier):
+                        per_objective_modifier[idx] += penalty
+            else:
+                global_modifier += penalty
+
+        total_penalty = global_modifier + sum(per_objective_modifier)
+        engine_scores = []
+        raw_objectives: Dict[str, float] = {}
+        for idx, spec in enumerate(self.scoring_specs):
+            val = resolve_metric_value(analyses_combined, f"{spec.metric}_mean")
+            if val is None and spec.metric.endswith(("_usd", "_btc")):
+                val = resolve_metric_value(analyses_combined, f"{spec.metric.rsplit('_', 1)[0]}_mean")
+
+            if val is None:
+                raise ValueError(
+                    "missing optimizer scoring metric "
+                    f"{spec.metric!r} (expected {spec.metric}_mean); "
+                    f"available metrics: {_format_available_metric_keys(analyses_combined)}"
+                )
+            raw_value = float(val)
+            raw_objectives[spec.metric] = raw_value
+            penalty_total = global_modifier + per_objective_modifier[idx]
+            if penalty_total:
+                engine_scores.append(penalty_total)
+            else:
+                engine_scores.append(to_engine_value(spec, raw_value))
+        if return_raw_objectives:
+            return tuple(engine_scores), total_penalty, raw_objectives
+        return tuple(engine_scores), total_penalty
+
+    def __del__(self):
+        for attachment_map in self._attachments.values():
+            for attachment in attachment_map.values():
+                attachment.close()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("shared_hlcvs_np", None)
+        state.pop("shared_btc_np", None)
+        state.pop("_attachments", None)
+        state.pop("shared_array_manager", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.shared_array_manager = None
+        self.shared_hlcvs_np = {}
+        self.shared_btc_np = {}
+        self._attachments = {"hlcvs": {}, "btc": {}}
+        for exchange in self.exchanges:
+            self._ensure_attached(exchange)
+
+
+class SuiteEvaluator:
+    def __init__(
+        self,
+        base_evaluator: Evaluator,
+        scenario_contexts: List[ScenarioEvalContext],
+        aggregate_cfg: Dict[str, Any],
+    ) -> None:
+        self.base = base_evaluator
+        self.contexts = scenario_contexts
+        self.aggregate_cfg = aggregate_cfg
+        self.base.build_limit_checks(self.aggregate_cfg)
+        # Cache for master dataset attachments (shared across scenarios)
+        self._master_attachments: Dict[str, Dict[str, Any]] = {"hlcvs": {}, "btc": {}}
+        self._master_arrays: Dict[str, Dict[str, np.ndarray]] = {"hlcvs": {}, "btc": {}}
+
+    def _ensure_master_attachment(self, spec, cache_key: str, array_type: str) -> np.ndarray:
+        """Attach to master SharedMemory if not already attached."""
+        if cache_key not in self._master_arrays[array_type]:
+            attachment = attach_shared_array(spec)
+            self._master_attachments[array_type][cache_key] = attachment
+            self._master_arrays[array_type][cache_key] = attachment.array
+        return self._master_arrays[array_type][cache_key]
+
+    def _get_lazy_slice_data(
+        self, ctx: ScenarioEvalContext, exchange: str
+    ) -> tuple[np.ndarray, np.ndarray | None, list[int] | None]:
+        """
+        Get data for lazy slicing mode.
+        Returns (hlcvs_view, btc_view, coin_indices).
+
+        Only applies TIME slicing here (creates views, O(1) memory).
+        Coin subsetting is deferred to build_backtest_payload which does it efficiently.
+        """
+        master_spec = ctx.master_hlcvs_specs[exchange]
+        master_array = self._ensure_master_attachment(master_spec, master_spec.name, "hlcvs")
+
+        time_slice = ctx.time_slice.get(exchange) if ctx.time_slice else None
+        coin_indices = ctx.coin_slice_indices.get(exchange) if ctx.coin_slice_indices else None
+
+        # Time slicing creates a VIEW (no copy, O(1) memory)
+        if time_slice is not None:
+            start_idx, end_idx = time_slice
+            hlcvs_view = master_array[start_idx:end_idx]
+        else:
+            hlcvs_view = master_array
+
+        # BTC slice (time-only slicing creates a view)
+        btc_view = None
+        master_btc_spec = ctx.master_btc_specs.get(exchange) if ctx.master_btc_specs else None
+        if master_btc_spec is not None:
+            master_btc = self._ensure_master_attachment(master_btc_spec, master_btc_spec.name, "btc")
+            if time_slice is not None:
+                start_idx, end_idx = time_slice
+                btc_view = master_btc[start_idx:end_idx]
+            else:
+                btc_view = master_btc
+
+        # Return coin_indices to let build_backtest_payload handle subsetting in one step
+        return hlcvs_view, btc_view, coin_indices
+
+    def _uses_lazy_slicing(self, ctx: ScenarioEvalContext, exchange: str) -> bool:
+        """Check if context uses lazy slicing for the given exchange."""
+        return (
+            ctx.master_hlcvs_specs is not None
+            and exchange in ctx.master_hlcvs_specs
+            and ctx.master_hlcvs_specs[exchange] is not None
+        )
+
+    def _ensure_context_attachment(self, ctx: ScenarioEvalContext, exchange: str) -> None:
+        """Attach to SharedMemory for non-lazy-slicing contexts only."""
+        # Skip if using lazy slicing - slices are computed on-demand in evaluate()
+        if self._uses_lazy_slicing(ctx, exchange):
+            return
+
+        # Original flow: per-scenario SharedMemory
+        if exchange not in ctx.shared_hlcvs_np:
+            if exchange in ctx.hlcvs_specs and ctx.hlcvs_specs[exchange] is not None:
+                attachment = attach_shared_array(ctx.hlcvs_specs[exchange])
+                ctx.attachments["hlcvs"][exchange] = attachment
+                ctx.shared_hlcvs_np[exchange] = attachment.array
+        if exchange not in ctx.shared_btc_np and exchange in ctx.btc_usd_specs:
+            if ctx.btc_usd_specs[exchange] is not None:
+                attachment = attach_shared_array(ctx.btc_usd_specs[exchange])
+                ctx.attachments["btc"][exchange] = attachment
+                ctx.shared_btc_np[exchange] = attachment.array
+
+    def evaluate(self, individual, overrides_list):
+        individual[:] = enforce_bounds(individual, self.base.bounds, self.base.sig_digits)
+        config = individual_to_config(
+            individual,
+            optimizer_overrides,
+            overrides_list,
+            self.base.config,
+            key_paths=self.base.key_paths,
+        )
+        individual_hash = calc_hash(individual)
+        seen_hashes = self.base.seen_hashes
+        duplicate_counter = self.base.duplicate_counter
+
+        if self.base.use_duplicate_guard:
+            if individual_hash in seen_hashes:
+                existing_entry = seen_hashes[individual_hash]
+                existing_score = None
+                existing_penalty = 0.0
+                if existing_entry is not None:
+                    existing_score, existing_penalty = existing_entry
+                duplicate_counter["total"] += 1
+                perturbation_funcs = [
+                    self.base.perturb_x_pct,
+                    self.base.perturb_step_digits,
+                    self.base.perturb_gaussian,
+                    self.base.perturb_random_subset,
+                    self.base.perturb_sample_some,
+                    self.base.perturb_large_uniform,
+                ]
+                for perturb_fn in perturbation_funcs:
+                    perturbed = perturb_fn(individual)
+                    perturbed = enforce_bounds(perturbed, self.base.bounds, self.base.sig_digits)
+                    new_hash = calc_hash(perturbed)
+                    if new_hash not in seen_hashes:
+                        individual[:] = perturbed
+                        seen_hashes[new_hash] = None
+                        config = individual_to_config(
+                            perturbed,
+                            optimizer_overrides,
+                            overrides_list,
+                            self.base.config,
+                            key_paths=self.base.key_paths,
+                        )
+                        duplicate_counter["resolved"] += 1
+                        break
+                else:
+                    if existing_score is not None:
+                        duplicate_counter["reused"] += 1
+                        return tuple(existing_score), existing_penalty, None
+            else:
+                seen_hashes[individual_hash] = None
+
+        scenario_results: List[ScenarioResult] = []
+        liquidated = False
+
+        from tools.iterative_backtester import combine_analyses as combine
+
+        for ctx in self.contexts:
+            scenario_config = deepcopy(config)
+            scenario_config["backtest"]["start_date"] = ctx.config["backtest"]["start_date"]
+            scenario_config["backtest"]["end_date"] = ctx.config["backtest"]["end_date"]
+            scenario_config["backtest"]["coins"] = deepcopy(ctx.config["backtest"]["coins"])
+            scenario_config["backtest"]["cache_dir"] = deepcopy(
+                ctx.config["backtest"].get("cache_dir", {})
+            )
+            scenario_config.setdefault("live", {})
+            scenario_config["live"]["approved_coins"] = deepcopy(
+                ctx.config["live"].get("approved_coins", {})
+            )
+            scenario_config["live"]["ignored_coins"] = deepcopy(
+                ctx.config["live"].get("ignored_coins", {})
+            )
+            logging.debug(
+                "Optimizer scenario %s | start=%s end=%s coins=%s",
+                ctx.label,
+                scenario_config["backtest"].get("start_date"),
+                scenario_config["backtest"].get("end_date"),
+                list(scenario_config["backtest"]["coins"].keys()),
+            )
+            if ctx.overrides:
+                _apply_config_overrides(scenario_config, ctx.overrides)
+            scenario_config["disable_plotting"] = True
+
+            analyses = {}
+            for exchange in ctx.exchanges:
+                # Get data arrays - either from lazy slicing or cached SharedMemory
+                if self._uses_lazy_slicing(ctx, exchange):
+                    # Get time-sliced VIEW (O(1) memory) + coin indices
+                    # Coin subsetting happens inside build_backtest_payload (single copy)
+                    hlcvs_data, btc_data, coin_indices = self._get_lazy_slice_data(ctx, exchange)
+                else:
+                    self._ensure_context_attachment(ctx, exchange)
+                    hlcvs_data = ctx.shared_hlcvs_np[exchange]
+                    btc_data = ctx.shared_btc_np.get(exchange)
+                    coin_indices = ctx.coin_indices.get(exchange)
+
+                payload = build_backtest_payload(
+                    hlcvs_data,
+                    ctx.msss[exchange],
+                    scenario_config,
+                    exchange,
+                    btc_data,
+                    ctx.timestamps.get(exchange),
+                    coin_indices=coin_indices,
+                    metrics_only=True,
+                )
+                try:
+                    fills, equities_array, analysis = execute_backtest(payload, scenario_config)
+                except BaseException as exc:
+                    if not _is_recoverable_backtest_candidate_error(exc):
+                        raise
+                    error = f"{exc.__class__.__name__}: {exc}"
+                    logging.debug(
+                        "Optimizer suite candidate invalid due to recoverable backtest failure | label=%s | exchange=%s | error=%s",
+                        ctx.label,
+                        exchange,
+                        error,
+                    )
+                    objectives, total_penalty, metrics_payload = _build_invalid_candidate_metrics(
+                        self.base.config["optimize"]["scoring"],
+                        error,
+                        include_stats=False,
+                        include_suite_metrics=True,
+                    )
+                    _set_candidate_metrics(individual, metrics_payload)
+                    actual_hash = calc_hash(individual)
+                    self.base.seen_hashes[actual_hash] = (tuple(objectives), total_penalty)
+                    return tuple(objectives), total_penalty, metrics_payload
+                analyses[exchange] = analysis
+                liquidated = liquidated or _analysis_indicates_liquidation(
+                    analysis, scenario_config
+                )
+
+                # Free backtest results to allow memory reuse
+                del fills
+                del equities_array
+                del payload
+
+            combined_metrics = combine(analyses)
+            stats = combined_metrics.get("stats", {})
+            logging.debug(
+                "Scenario metrics | label=%s adg_pnl=%s peak_recovery_hours_pnl=%s",
+                ctx.label,
+                (
+                    stats.get("adg_pnl", {}).get("mean")
+                    if isinstance(stats.get("adg_pnl"), dict)
+                    else stats.get("adg_pnl")
+                ),
+                (
+                    stats.get("peak_recovery_hours_pnl", {}).get("mean")
+                    if isinstance(stats.get("peak_recovery_hours_pnl"), dict)
+                    else stats.get("peak_recovery_hours_pnl")
+                ),
+            )
+            scenario_results.append(
+                ScenarioResult(
+                    scenario=SuiteScenario(
+                        label=ctx.label,
+                        start_date=None,
+                        end_date=None,
+                        coins=None,
+                        ignored_coins=None,
+                    ),
+                    per_exchange={},
+                    metrics={"stats": combined_metrics.get("stats", {})},
+                    elapsed_seconds=0.0,
+                    output_path=None,
+                )
+            )
+
+        aggregate_summary = aggregate_metrics(scenario_results, self.aggregate_cfg)
+        suite_payload = build_suite_metrics_payload(scenario_results, aggregate_summary)
+        aggregate_stats = aggregate_summary.get("stats", {})
+
+        flat_stats = flatten_metric_stats(aggregate_stats)
+        # Override _mean with correctly aggregated values so calc_fitness
+        # respects the aggregate config (e.g. "max" instead of "mean").
+        aggregated_values = aggregate_summary.get("aggregated", {})
+        for metric, agg_value in aggregated_values.items():
+            flat_stats[f"{metric}_mean"] = agg_value
+        objectives, total_penalty = self.base.calc_fitness(flat_stats)
+        objectives_map = {f"w_{i}": val for i, val in enumerate(objectives)}
+
+        metrics_payload = {
+            "objectives": objectives_map,
+            "suite_metrics": suite_payload,
+            "constraint_violation": total_penalty,
+            "liquidated": liquidated,
+        }
+
+        _set_candidate_metrics(individual, metrics_payload)
+        actual_hash = calc_hash(individual)
+        if self.base.use_duplicate_guard:
+            self.base.seen_hashes[actual_hash] = (tuple(objectives), total_penalty)
+        return tuple(objectives), total_penalty, metrics_payload
+
+    def __del__(self):
+        for ctx in self.contexts:
+            for attachment in ctx.attachments.get("hlcvs", {}).values():
+                try:
+                    attachment.close()
+                except Exception:
+                    pass
+            for attachment in ctx.attachments.get("btc", {}).values():
+                try:
+                    attachment.close()
+                except Exception:
+                    pass
+
+
+def add_extra_options(parser, *, help_all: bool):
+    parser.add_argument(
+        "-t",
+        "--start",
+        type=str,
+        required=False,
+        dest="starting_configs",
+        default=None,
+        help=(
+            "Start with given live configs. Single json file or dir with multiple json files"
+            if help_all
+            else argparse.SUPPRESS
+        ),
+    )
+    parser.add_argument(
+        "-ft",
+        "--fine_tune_params",
+        "--fine-tune-params",
+        type=str,
+        default="",
+        dest="fine_tune_params",
+        help=(
+            "Comma-separated optimize bounds selectors to tune; other parameters are fixed to their current config values"
+            if help_all
+            else argparse.SUPPRESS
+        ),
+    )
+
+
+def _resolve_cli_limits_override(args, existing_limits=None) -> list[dict] | None:
+    raw_limits_payload = getattr(args, "optimize.limits", None)
+    raw_limit_entries = list(getattr(args, "limit_entries", []) or [])
+    clear_limits = bool(getattr(args, "clear_limits", False))
+
+    if raw_limits_payload is None and not raw_limit_entries and not clear_limits:
+        return None
+
+    replacement: list[dict] = []
+    if not clear_limits and raw_limits_payload is None and existing_limits is not None:
+        replacement.extend(normalize_limit_entries(existing_limits))
+    if raw_limits_payload is not None:
+        replacement.extend(normalize_limit_entries(raw_limits_payload))
+    if raw_limit_entries:
+        replacement.extend(parse_limit_cli_entries(raw_limit_entries))
+    return normalize_limit_entries(replacement)
+
+
+def apply_fine_tune_bounds(
+    config: dict,
+    fine_tune_params: list[str],
+    cli_overridden_bounds: set[str],
+) -> None:
+    bounds = config.get("optimize", {}).get("bounds", {})
+
+    def _resolve_bound_selectors(selectors, label: str) -> set[str]:
+        resolved: set[str] = set()
+        selectors_sorted = sorted(
+            {str(selector).strip() for selector in selectors if str(selector).strip()}
+        )
+        if not selectors_sorted:
+            return resolved
+        logging.info("%s selectors:", label)
+        for selector in selectors_sorted:
+            matches = sorted(key for key in bounds if selector in key)
+            if not matches:
+                logging.warning("%s selector matched no optimize bounds: %s", label, selector)
+                continue
+            logging.info("  %s ->", selector)
+            for match in matches:
+                logging.info("    %s", match)
+            resolved.update(matches)
+        return resolved
+
+    def _log_bound_set(header: str, keys: set[str]) -> None:
+        if not keys:
+            logging.info("%s: none", header)
+            return
+        logging.info("%s:", header)
+        for key in sorted(keys):
+            logging.info("  %s", key)
+
+    def _resolve_bound_key_path(bound_key: str):
+        if bound_key in OPTIMIZABLE_BOT_KEY_PATHS:
+            return OPTIMIZABLE_BOT_KEY_PATHS[bound_key]
+        try:
+            pside, param = bound_key.split("_", 1)
+        except ValueError:
+            return None
+        if pside not in ("long", "short"):
+            return None
+        return ("bot", pside, param)
+
+    def _fix_bound_to_current_value(bound_key: str) -> bool:
+        path = _resolve_bound_key_path(bound_key)
+        if path is None:
+            logging.warning("fine-tune bounds: unable to resolve key '%s', skipping", bound_key)
+            return False
+        target = config
+        try:
+            for part in path:
+                target = target[part]
+        except (KeyError, TypeError):
+            logging.warning(
+                "fine-tune bounds: missing current config value for '%s', leaving bounds unchanged",
+                bound_key,
+            )
+            return False
+        try:
+            value_float = float(target)
+            bounds[bound_key] = [value_float, value_float]
+        except (TypeError, ValueError):
+            bounds[bound_key] = [target, target]
+        return True
+
+    # First, normalize any CLI overrides such that single values mean fixed bounds
+    for key in cli_overridden_bounds:
+        if key not in bounds:
+            continue
+        raw_val = bounds[key]
+        if isinstance(raw_val, (list, tuple)):
+            if len(raw_val) == 1:
+                bounds[key] = [float(raw_val[0]), float(raw_val[0])]
+        else:
+            try:
+                val = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            bounds[key] = [val, val]
+
+    fine_tune_set = _resolve_bound_selectors(fine_tune_params, "fine-tune")
+    config_fixed_params = _resolve_bound_selectors(
+        config.get("optimize", {}).get("fixed_params", []) or [],
+        "optimize.fixed_params",
+    )
+
+    effective_fixed_params = set(config_fixed_params)
+    if fine_tune_params:
+        effective_fixed_params.update(key for key in bounds if key not in fine_tune_set)
+
+    if not effective_fixed_params:
+        return
+
+    if fine_tune_set:
+        _log_bound_set("fine-tune tunable bounds", fine_tune_set)
+    _log_bound_set("fixed optimize bounds", effective_fixed_params)
+
+    for key in sorted(effective_fixed_params):
+        if key not in bounds:
+            continue
+        _fix_bound_to_current_value(key)
+
+
+def extract_configs(path):
+    return list(iter_extract_configs(path))
+
+
+def iter_extract_configs(path):
+    if not os.path.exists(path):
+        return
+    if path.endswith("_all_results.bin"):
+        logging.info(f"Skipping {path}")
+        return
+    if path.endswith(".json"):
+        try:
+            raw = load_hjson_config(path, log_errors=False)
+            yield _extract_starting_config(raw, source=path)
+        except Exception as e:
+            logging.warning(f"failed to extract bot config from starting config {path}: {e}")
+        return
+    if path.endswith("_pareto.txt"):
+        with open(path) as f:
+            for line in f:
+                try:
+                    cfg = json.loads(line)
+                    yield _extract_starting_config(cfg, source=path)
+                except Exception as e:
+                    logging.warning(f"failed to extract bot config from starting config {path}: {e}")
+
+
+def _extract_starting_config(raw_config, *, source: str = "<memory>"):
+    if not isinstance(raw_config, dict):
+        raise TypeError(f"expected dict, got {type(raw_config).__name__}")
+    current = raw_config
+    if isinstance(current.get("config"), dict):
+        current = current["config"]
+    bot_cfg = current.get("bot")
+    if not isinstance(bot_cfg, dict):
+        raise KeyError("missing bot config")
+    extracted = {
+        "bot": format_bot_config(
+            bot_cfg,
+            live_cfg=current.get("live"),
+            verbose=False,
+        )
+    }
+    live_cfg = current.get("live")
+    if isinstance(live_cfg, dict) and live_cfg.get("strategy_kind"):
+        extracted["live"] = {"strategy_kind": live_cfg["strategy_kind"]}
+    optimize_cfg = current.get("optimize")
+    if isinstance(optimize_cfg, dict) and isinstance(optimize_cfg.get("bounds"), dict):
+        extracted["optimize"] = {"bounds": deepcopy(optimize_cfg["bounds"])}
+    record_source = source or "<memory>"
+    extracted["_starting_config_source"] = record_source
+    return extracted
+
+
+def _build_starting_seed_config(cfg):
+    if not isinstance(cfg, dict):
+        raise TypeError(f"expected dict, got {type(cfg).__name__}")
+    if all(pside in cfg and isinstance(cfg.get(pside), dict) for pside in ("long", "short")):
+        extracted = {"bot": format_bot_config(cfg, verbose=False)}
+    elif "bot" in cfg and isinstance(cfg.get("bot"), dict):
+        extracted = cfg
+    else:
+        extracted = _extract_starting_config(cfg)
+    seed = get_template_config()
+    seed["bot"] = deep_updated(seed["bot"], deepcopy(extracted["bot"]))
+    if isinstance(extracted.get("live"), dict):
+        seed["live"] = deep_updated(seed["live"], deepcopy(extracted["live"]))
+    optimize_cfg = extracted.get("optimize")
+    if isinstance(optimize_cfg, dict) and isinstance(optimize_cfg.get("bounds"), dict):
+        seed["optimize"]["bounds"] = deep_updated(
+            seed["optimize"]["bounds"], deepcopy(optimize_cfg["bounds"])
+        )
+    return seed
+
+
+def get_starting_configs(starting_configs: str):
+    return list(iter_starting_configs(starting_configs))
+
+
+def iter_starting_configs(starting_configs: str):
+    if starting_configs is None:
+        return
+    if os.path.isdir(starting_configs):
+        with os.scandir(starting_configs) as entries:
+            for entry in entries:
+                yield from iter_starting_configs(entry.path)
+        return
+    yield from iter_extract_configs(starting_configs)
+
+
+def configs_to_individuals(
+    cfgs,
+    bounds,
+    sig_digits=0,
+    optimization_shape: OptimizationShape | None = None,
+):
+    inds, _ = configs_to_individuals_streaming(
+        cfgs,
+        bounds,
+        sig_digits=sig_digits,
+        optimization_shape=optimization_shape,
+    )
+    return inds
+
+
+def configs_to_individuals_streaming(
+    cfgs,
+    bounds,
+    sig_digits=0,
+    optimization_shape: OptimizationShape | None = None,
+):
+    inds = set()
+    raw_count = 0
+    for cfg in cfgs:
+        raw_count += 1
+        try:
+            fcfg = _build_starting_seed_config(cfg)
+            individual = config_to_individual(
+                fcfg,
+                bounds,
+                sig_digits,
+                optimization_shape=optimization_shape,
+            )
+            inds.add(tuple(individual))
+        except Exception as e:
+            logging.warning(f"failed to use starting config as optimizer seed: {e}")
+    return list(inds), raw_count
+
+
+async def main():
+    raw_argv = sys.argv[1:]
+    help_all = help_all_requested(raw_argv)
+    parser = build_command_parser(
+        prog=get_cli_prog("optimize"),
+        description="run optimizer",
+        usage="%(prog)s [config_path] [options]",
+        epilog=(
+            "Examples:\n"
+            "  passivbot optimize configs/examples/default_trailing_grid_long_npos7.json -s XMR -sd 2025 -c 4 --suite n\n"
+            "  passivbot optimize -e bybit -s BTC,ETH -i 10000 -ps 200\n"
+            "\n"
+            "Use --help-all to show every config override flag, including optimize bounds."
+        ),
+    )
+    parser.add_argument(
+        "config_path",
+        type=str,
+        default=None,
+        nargs="?",
+        help="path to json/hjson passivbot config (defaults to in-code schema defaults if omitted)",
+    )
+    add_help_all_argument(
+        parser,
+        help_all=help_all,
+        help_text="Show all optimizer override flags, including advanced bounds and backend options.",
+    )
+
+    logging_group = parser.add_argument_group("Logging")
+    logging_group.add_argument(
+        "--log-level",
+        dest="log_level",
+        default=None,
+        help="Logging verbosity (warning, info, debug, trace or 0-3).",
+    )
+    suite_group = parser.add_argument_group("Suite")
+    suite_group.add_argument(
+        "--suite",
+        nargs="?",
+        const="true",
+        default=None,
+        type=str2bool,
+        metavar="y/n",
+        help="Enable or disable suite mode for optimizer run (omit to use config's suite_enabled setting).",
+    )
+    suite_group.add_argument(
+        "--scenarios",
+        "-sc",
+        type=str,
+        default=None,
+        metavar="LABELS",
+        help="Comma-separated list of scenario labels to run (implies --suite y). "
+        "Example: --scenarios base,binance_only",
+    )
+    suite_group.add_argument(
+        "--suite-config",
+        type=str,
+        default=None,
+        help="Optional config file providing backtest.scenarios overrides.",
+    )
+
+    group_map = {
+        "Coin Selection": parser.add_argument_group("Coin Selection"),
+        "Date Range": parser.add_argument_group("Date Range"),
+        "Optimizer": parser.add_argument_group("Optimizer"),
+        "Suite": suite_group,
+        "Logging": logging_group,
+        "Backtest Runtime": parser.add_argument_group("Backtest Runtime"),
+        "Optimize Common": parser.add_argument_group("Optimize Common"),
+        "Optimize Bounds": parser.add_argument_group("Optimize Bounds"),
+        "Optimize DEAP": parser.add_argument_group("Optimize DEAP"),
+        "Optimize Pymoo": parser.add_argument_group("Optimize Pymoo"),
+        "Advanced Overrides": parser.add_argument_group("Advanced Overrides"),
+    }
+
+    template_config = project_template_config_for_cli(get_template_config(), "optimize")
+    allowed_config_keys = add_config_arguments(
+        parser,
+        template_config,
+        command="optimize",
+        help_all=help_all,
+        group_map=group_map,
+    )
+    optimize_common_group = group_map["Optimize Common"]
+    optimize_common_group.add_argument(
+        "-l",
+        "--limit",
+        action="append",
+        dest="limit_entries",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "Repeatable optimize limit override. Example: "
+            "\"drawdown_worst > 0.35\" or "
+            "\"loss_profit_ratio outside_range [0.05,0.7]\""
+        ),
+    )
+    optimize_common_group.add_argument(
+        "--clear-limits",
+        action="store_true",
+        dest="clear_limits",
+        help="Replace optimize.limits with an empty list before applying any --limits/--limit entries.",
+    )
+    add_extra_options(group_map["Advanced Overrides"], help_all=help_all)
+    raw_args = merge_negative_cli_values(expand_help_all_argv(raw_argv))
+    raw_args = _normalize_optional_bool_flag(raw_args, "--suite")
+    args = parser.parse_args(raw_args)
+    initial_log_level = resolve_log_level(args.log_level, None, fallback=1)
+    configure_logging(debug=initial_log_level)
+    source_config, base_config_path, raw_snapshot = load_input_config(args.config_path)
+    existing_limits = deepcopy(source_config.get("optimize", {}).get("limits"))
+    update_config_with_args(source_config, args, verbose=True, allowed_keys=allowed_config_keys)
+    cli_limits_override = _resolve_cli_limits_override(args, existing_limits=existing_limits)
+    if cli_limits_override is not None:
+        recursive_config_update(
+            source_config,
+            "optimize.limits",
+            cli_limits_override,
+            verbose=True,
+        )
+    config = prepare_config(
+        source_config,
+        base_config_path=base_config_path,
+        verbose=False,
+        raw_snapshot=raw_snapshot,
+    )
+    config_logging_value = get_optional_config_value(config, "logging.level", None)
+    effective_log_level = resolve_log_level(args.log_level, config_logging_value, fallback=1)
+    if effective_log_level != initial_log_level:
+        configure_logging(debug=effective_log_level)
+    logging.info(
+        "Config normalized for optimization | template=%s | scoring=%s",
+        TEMPLATE_CONFIG_MODE,
+        ",".join(objective_metric_names(config)),
+    )
+    fine_tune_params = (
+        [p.strip() for p in (args.fine_tune_params or "").split(",") if p.strip()]
+        if getattr(args, "fine_tune_params", "")
+        else []
+    )
+    cli_bounds_overrides = {
+        key.split("optimize.bounds.", 1)[1]
+        for key, value in vars(args).items()
+        if key.startswith("optimize.bounds.") and value is not None
+    }
+    apply_fine_tune_bounds(config, fine_tune_params, cli_bounds_overrides)
+    suite_override = None
+    if args.suite_config:
+        logging.info("loading suite config %s", args.suite_config)
+        override_cfg = load_prepared_config(args.suite_config, verbose=False)
+        override_backtest = override_cfg.get("backtest", {})
+        # Support both new (scenarios at top level) and legacy (suite wrapper) formats
+        if "scenarios" in override_backtest:
+            suite_override = {
+                "scenarios": override_backtest.get("scenarios", []),
+                "aggregate": override_backtest.get("aggregate", {"default": "mean"}),
+            }
+        elif "suite" in override_backtest:
+            # Legacy format - extract from suite wrapper
+            suite_override = override_backtest["suite"]
+        else:
+            raise ValueError(f"Suite config {args.suite_config} must define backtest.scenarios.")
+    suite_cfg = extract_suite_config(config, suite_override)
+
+    # Handle --scenarios filter (implies --suite y)
+    scenario_filter = getattr(args, "scenarios", None)
+    if scenario_filter:
+        labels = [label.strip() for label in scenario_filter.split(",") if label.strip()]
+        suite_cfg["scenarios"] = filter_scenarios_by_label(suite_cfg.get("scenarios", []), labels)
+        suite_cfg["enabled"] = True  # --scenarios implies suite mode
+        logging.info("Filtered to %d scenario(s): %s", len(labels), ", ".join(labels))
+
+    # --suite CLI arg overrides config (applied after --scenarios so explicit --suite n wins)
+    if args.suite is not None:
+        recursive_config_update(config, "backtest.suite_enabled", bool(args.suite), verbose=True)
+        suite_cfg["enabled"] = bool(args.suite)
+    backtest_exchanges = require_config_value(config, "backtest.exchanges")
+    await format_approved_ignored_coins(config, backtest_exchanges)
+    interrupted = False
+    pool = None
+    manager = None
+    pool_terminated = False
+    try:
+        array_manager = SharedArrayManager()
+        hlcvs_specs = {}
+        btc_usd_specs = {}
+        msss = {}
+        timestamps_dict = {}
+        config["backtest"]["coins"] = {}
+        aggregate_cfg: Dict[str, Any] = {"default": "mean"}
+        scenario_contexts: List[ScenarioEvalContext] = []
+        suite_enabled = bool(suite_cfg.get("enabled"))
+
+        if suite_enabled:
+            scenario_contexts, aggregate_cfg = await prepare_suite_contexts(
+                config,
+                suite_cfg,
+                shared_array_manager=array_manager,
+            )
+            if not scenario_contexts:
+                raise ValueError("Suite configuration produced no scenarios.")
+            logging.info("Optimizer suite enabled with %d scenario(s)", len(scenario_contexts))
+            first_ctx = scenario_contexts[0]
+            hlcvs_specs = first_ctx.hlcvs_specs
+            btc_usd_specs = first_ctx.btc_usd_specs
+            msss = first_ctx.msss
+            timestamps_dict = first_ctx.timestamps
+            config["backtest"]["coins"] = deepcopy(first_ctx.config["backtest"]["coins"])
+            backtest_exchanges = sorted({ex for ctx in scenario_contexts for ex in ctx.exchanges})
+
+            # Estimate memory usage (per-scenario SharedMemory, shared by all workers)
+            total_shm_bytes = 0
+            seen_specs = set()
+            for ctx in scenario_contexts:
+                for spec_map in (
+                    ctx.hlcvs_specs,
+                    ctx.btc_usd_specs,
+                    ctx.master_hlcvs_specs or {},
+                    ctx.master_btc_specs or {},
+                ):
+                    for spec in spec_map.values():
+                        if spec is None:
+                            continue
+                        if spec.name in seen_specs:
+                            continue
+                        seen_specs.add(spec.name)
+                        total_shm_bytes += np.prod(spec.shape) * np.dtype(spec.dtype).itemsize
+            if total_shm_bytes > 0:
+                total_shm_gb = total_shm_bytes / (1024**3)
+                try:
+                    import shutil
+
+                    if hasattr(os, "sysconf"):
+                        pages = os.sysconf("SC_PHYS_PAGES")
+                        page_size = os.sysconf("SC_PAGE_SIZE")
+                        available_gb = (pages * page_size) / (1024**3)
+                    else:
+                        available_gb = None
+                    shm_gb = None
+                    if os.path.exists("/dev/shm"):
+                        usage = shutil.disk_usage("/dev/shm")
+                        shm_gb = usage.total / (1024**3)
+                except Exception:
+                    available_gb = None
+                    shm_gb = None
+                logging.info(
+                    "Memory estimate | scenarios=%d | shared_memory=%.1fGB%s",
+                    len(scenario_contexts),
+                    total_shm_gb,
+                    f" | system={available_gb:.1f}GB" if available_gb else "",
+                )
+                if shm_gb is not None:
+                    logging.info("Shared memory filesystem size | /dev/shm=%.1fGB", shm_gb)
+                if available_gb and total_shm_gb > available_gb * 0.7:
+                    logging.warning(
+                        "Shared memory for scenarios (%.1fGB) is high relative to RAM (%.1fGB). "
+                        "Consider using fewer/smaller scenarios.",
+                        total_shm_gb,
+                        available_gb,
+                    )
+        else:
+            # New behavior: derive data strategy from exchange count
+            # - Single exchange = use that exchange's data only
+            # - Multiple exchanges = best-per-coin combination (combined)
+            use_combined = len(backtest_exchanges) > 1
+
+            if use_combined:
+                exchange = "combined"
+                coins, mss = _register_exchange_data(
+                    exchange,
+                    await prepare_hlcvs_mss(config, exchange),
+                    config,
+                    msss=msss,
+                    hlcvs_specs=hlcvs_specs,
+                    btc_usd_specs=btc_usd_specs,
+                    timestamps_dict=timestamps_dict,
+                    array_manager=array_manager,
+                )
+                exchange_preference = defaultdict(list)
+                for coin in coins:
+                    exchange_preference[mss[coin]["exchange"]].append(coin)
+                for ex in exchange_preference:
+                    logging.info(f"chose {ex} for {','.join(exchange_preference[ex])}")
+            else:
+                tasks = {
+                    exchange: asyncio.create_task(prepare_hlcvs_mss(config, exchange))
+                    for exchange in backtest_exchanges
+                }
+                for exchange, task in tasks.items():
+                    _register_exchange_data(
+                        exchange,
+                        await task,
+                        config,
+                        msss=msss,
+                        hlcvs_specs=hlcvs_specs,
+                        btc_usd_specs=btc_usd_specs,
+                        timestamps_dict=timestamps_dict,
+                        array_manager=array_manager,
+                    )
+        exchanges = backtest_exchanges
+        exchanges_fname = "combined" if len(backtest_exchanges) > 1 else "_".join(exchanges)
+        date_fname = ts_to_date(utc_ms())[:19].replace(":", "_")
+        coins = sorted(set([x for y in config["backtest"]["coins"].values() for x in y]))
+        suite_flag = suite_enabled or bool(args.suite)
+        if suite_flag:
+            coins_fname = f"suite_{len(coins)}_coins"
+        else:
+            coins_fname = "_".join(coins) if len(coins) <= 6 else f"{len(coins)}_coins"
+        hash_snippet = uuid4().hex[:8]
+        n_days = int(
+            round(
+                (
+                    date_to_ts(require_config_value(config, "backtest.end_date"))
+                    - date_to_ts(require_config_value(config, "backtest.start_date"))
+                )
+                / (1000 * 60 * 60 * 24)
+            )
+        )
+        results_dir = make_get_filepath(
+            f"optimize_results/{date_fname}_{exchanges_fname}_{n_days}days_{coins_fname}_{hash_snippet}/"
+        )
+        os.makedirs(results_dir, exist_ok=True)
+        config["results_dir"] = results_dir
+        results_filename = os.path.join(results_dir, "all_results.bin")
+        config["results_filename"] = results_filename
+        overrides_list = config.get("optimize", {}).get("enable_overrides", [])
+
+        # Shared state used by workers for duplicate detection
+        manager = multiprocessing.Manager()
+        seen_hashes = manager.dict()
+        duplicate_counter = manager.dict()
+        duplicate_counter["total"] = 0
+        duplicate_counter["resolved"] = 0
+        duplicate_counter["reused"] = 0
+
+        # Initialize evaluator with shared memory references
+        evaluator = Evaluator(
+            hlcvs_specs=hlcvs_specs,
+            btc_usd_specs=btc_usd_specs,
+            msss=msss,
+            config=config,
+            seen_hashes=seen_hashes,
+            duplicate_counter=duplicate_counter,
+            timestamps=timestamps_dict,
+            shared_array_manager=array_manager,
+        )
+
+        if suite_enabled:
+            evaluator_for_pool = SuiteEvaluator(evaluator, scenario_contexts, aggregate_cfg)
+        else:
+            evaluator_for_pool = evaluator
+
+        logging.info(f"Finished initializing evaluator...")
+        flush_interval = 60  # or read from your config
+        sig_digits = config["optimize"]["round_to_n_significant_digits"]
+        pareto_max = config["optimize"].get("pareto_max_size", DEFAULT_PARETO_MAX_SIZE)
+        recorder = ResultRecorder(
+            results_dir=results_dir,
+            sig_digits=sig_digits,
+            flush_interval=flush_interval,
+            scoring_keys=config["optimize"]["scoring"],
+            compress=config["optimize"]["compress_results_file"],
+            write_all_results=config["optimize"].get("write_all_results", True),
+            pareto_max_size=pareto_max,
+            bounds=evaluator.bounds,
+        )
+        backend_name = config["optimize"]["backend"]
+        logging.info("Selected optimizer backend: %s", backend_name)
+        backend_runner = get_backend_runner(backend_name)
+        backend_result = backend_runner(
+            config=config,
+            evaluator=evaluator,
+            evaluator_for_pool=evaluator_for_pool,
+            recorder=recorder,
+            overrides_list=overrides_list,
+            duplicate_counter=duplicate_counter,
+            starting_configs_path=args.starting_configs,
+            constraint_fitness_cls=ConstraintAwareFitness,
+            ignore_sigint_in_worker=ignore_sigint_in_worker,
+            get_starting_configs=get_starting_configs,
+            configs_to_individuals=configs_to_individuals,
+            iter_starting_configs=iter_starting_configs,
+            configs_to_individuals_streaming=configs_to_individuals_streaming,
+            optimization_shape=evaluator.optimization_shape,
+            record_individual_result=_record_individual_result,
+            run_evolution=ea_mu_plus_lambda_stream,
+            build_config_fn=individual_to_config,
+            overrides_fn=optimizer_overrides,
+        )
+        pool = backend_result.get("pool")
+        pool_terminated = backend_result.get("pool_terminated", False)
+
+    except KeyboardInterrupt:
+        interrupted = True
+        logging.info("SIGINT received; starting graceful shutdown")
+        if "pool" in locals():
+            already = pool_state["terminated"] if "pool_state" in locals() else pool_terminated
+            if not already:
+                logging.info("Terminating worker pool...")
+                pool.terminate()
+                pool_terminated = True
+                if "pool_state" in locals():
+                    pool_state["terminated"] = True
+    except Exception as e:
+        logging.error(f"An error occurred: {e}")
+        traceback.print_exc()
+    finally:
+        if "recorder" in locals():
+            logging.info("Flushing Pareto/results recorder...")
+            try:
+                recorder.flush()
+            except Exception:
+                logging.exception("Failed to flush recorder")
+            logging.info("Closing results recorder...")
+            recorder.close()
+        if "pool" in locals() and pool is not None:
+            if interrupted and not pool_terminated:
+                logging.info("Terminating worker pool...")
+                pool.terminate()
+                pool_terminated = True
+            if pool_terminated or interrupted:
+                logging.info("Joining terminated worker pool...")
+            else:
+                logging.info("Closing worker pool...")
+                pool.close()
+            try:
+                pool.join()
+            except KeyboardInterrupt:
+                logging.info("Additional SIGINT received during pool join; continuing shutdown")
+        if manager is not None:
+            logging.info("Shutting down multiprocessing manager...")
+            try:
+                manager.shutdown()
+            except Exception:
+                logging.exception("Failed to shut down multiprocessing manager")
+        if "array_manager" in locals():
+            logging.info("Releasing shared memory...")
+            try:
+                array_manager.cleanup()
+            except Exception:
+                logging.exception("Failed to release shared memory")
+
+        logging.info("Shutdown complete.")
+        sys.exit(130 if interrupted else 0)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
